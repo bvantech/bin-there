@@ -1,0 +1,141 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Bin There",
+        "description": "Numbered storage bins with photos and printed labels, for everyone in the house. You can change these settings later.",
+        "data": {
+          "blocked_users": "People who may not use it",
+          "ai": "Suggest a name from a photo",
+          "printer": "House printer for the labels",
+          "paper": "Paper for the labels",
+          "sidebar_name": "Name in the sidebar"
+        },
+        "data_description": {
+          "blocked_users": "Leave empty to let everyone in. The people picked here do not get the page, the photos or the print button.",
+          "ai": "Needs an AI that can read pictures: one that is already set up in Home Assistant, or an Ollama server on your network. Without it, people type the name.",
+          "printer": "A network printer that Home Assistant already knows, or one you type in. Without one, labels are printed from the phone or computer.",
+          "paper": "Starts as the usual paper of your country. Letter fits sheets of ten 2 × 4 inch stickers (Avery 5163 / 8163); A4 fits sheets of ten 99.1 × 57 mm stickers (Avery L7173). Plain paper works too.",
+          "sidebar_name": "What the page is called in the sidebar, on the page itself and in the printer's list of jobs. Leave it empty for \"Bin There\"."
+        }
+      },
+      "ai": {
+        "title": "Names from photos",
+        "description": "A photo of a bin is sent from Home Assistant to this Ollama server, and nowhere else.",
+        "data": {
+          "ai_url": "Address of the Ollama server",
+          "ai_model": "Model",
+          "ai_timeout": "Longest wait for one photo"
+        },
+        "data_description": {
+          "ai_url": "For example http://192.168.1.50:11434",
+          "ai_model": "A model that can read pictures, for example gemma3:4b"
+        }
+      },
+      "printer": {
+        "title": "House printer",
+        "description": "The printer has to take print jobs over the network (IPP). Home Assistant asks it which kind of file it takes (a JPEG picture, PWG raster or PDF) and sends that. Most AirPrint and \"driverless\" printers work.",
+        "data": {
+          "printer_url": "Printer address",
+          "printer_name": "Name shown on the page"
+        },
+        "data_description": {
+          "printer_url": "For example ipp://192.168.1.60/ipp/print"
+        }
+      },
+      "ai_task": {
+        "title": "Names from photos",
+        "description": "A photo of a bin is handed to this AI. If it runs on the internet (Google, OpenAI, Anthropic, Home Assistant Cloud and others), the photo leaves your home and goes to that company. An AI on your own network keeps it at home.",
+        "data": {
+          "ai_entity": "AI that looks at the photo",
+          "ai_timeout": "Longest wait for an answer"
+        },
+        "data_description": {
+          "ai_entity": "Only the AIs that can be given a picture are listed.",
+          "ai_timeout": "After this many seconds the person types the name."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "No answer from that address. Check that the server is running and that Home Assistant can reach it.",
+      "bad_address": "That is not a web address. It should start with http:// or https:// and have no user name or password in it.",
+      "model_not_found": "That server does not have a model with this name.",
+      "bad_printer": "That is not a printer address. It should start with ipp://, ipps://, http:// or https:// and have no user name or password in it.",
+      "no_ai_task": "No AI that can look at pictures is set up in Home Assistant. Add one first under Settings > Devices & services, or pick another choice."
+    },
+    "abort": {
+      "single_instance_allowed": "Bin There is already set up. Change it with its settings button."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Bin There settings",
+        "description": "Numbered storage bins with photos and printed labels, for everyone in the house. You can change these settings later.",
+        "data": {
+          "blocked_users": "People who may not use it",
+          "ai": "Suggest a name from a photo",
+          "printer": "House printer for the labels",
+          "paper": "Paper for the labels",
+          "sidebar_name": "Name in the sidebar"
+        },
+        "data_description": {
+          "blocked_users": "Leave empty to let everyone in. The people picked here do not get the page, the photos or the print button.",
+          "ai": "Needs an AI that can read pictures: one that is already set up in Home Assistant, or an Ollama server on your network. Without it, people type the name.",
+          "printer": "A network printer that Home Assistant already knows, or one you type in. Without one, labels are printed from the phone or computer.",
+          "paper": "Starts as the usual paper of your country. Letter fits sheets of ten 2 × 4 inch stickers (Avery 5163 / 8163); A4 fits sheets of ten 99.1 × 57 mm stickers (Avery L7173). Plain paper works too.",
+          "sidebar_name": "What the page is called in the sidebar, on the page itself and in the printer's list of jobs. Leave it empty for \"Bin There\"."
+        }
+      },
+      "ai": {
+        "title": "Names from photos",
+        "description": "A photo of a bin is sent from Home Assistant to this Ollama server, and nowhere else.",
+        "data": {
+          "ai_url": "Address of the Ollama server",
+          "ai_model": "Model",
+          "ai_timeout": "Longest wait for one photo"
+        },
+        "data_description": {
+          "ai_url": "For example http://192.168.1.50:11434",
+          "ai_model": "A model that can read pictures, for example gemma3:4b"
+        }
+      },
+      "printer": {
+        "title": "House printer",
+        "description": "The printer has to take print jobs over the network (IPP). Home Assistant asks it which kind of file it takes (a JPEG picture, PWG raster or PDF) and sends that. Most AirPrint and \"driverless\" printers work.",
+        "data": {
+          "printer_url": "Printer address",
+          "printer_name": "Name shown on the page"
+        },
+        "data_description": {
+          "printer_url": "For example ipp://192.168.1.60/ipp/print"
+        }
+      },
+      "ai_task": {
+        "title": "Names from photos",
+        "description": "A photo of a bin is handed to this AI. If it runs on the internet (Google, OpenAI, Anthropic, Home Assistant Cloud and others), the photo leaves your home and goes to that company. An AI on your own network keeps it at home.",
+        "data": {
+          "ai_entity": "AI that looks at the photo",
+          "ai_timeout": "Longest wait for an answer"
+        },
+        "data_description": {
+          "ai_entity": "Only the AIs that can be given a picture are listed.",
+          "ai_timeout": "After this many seconds the person types the name."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "No answer from that address. Check that the server is running and that Home Assistant can reach it.",
+      "bad_address": "That is not a web address. It should start with http:// or https:// and have no user name or password in it.",
+      "model_not_found": "That server does not have a model with this name.",
+      "bad_printer": "That is not a printer address. It should start with ipp://, ipps://, http:// or https:// and have no user name or password in it.",
+      "no_ai_task": "No AI that can look at pictures is set up in Home Assistant. Add one first under Settings > Devices & services, or pick another choice."
+    }
+  },
+  "issues": {
+    "yaml_settings": {
+      "title": "Bin There: old settings lines can be removed",
+      "description": "Bin There now keeps its settings on Home Assistant's settings screens. The `storage_bins:` lines in configuration.yaml were copied there and are not read any more. Remove those lines and restart Home Assistant to make this notice go away."
+    }
+  }
+}

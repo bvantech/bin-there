@@ -1,0 +1,25 @@
+{
+  "domain": "storage_bins",
+  "name": "Bin There",
+  "after_dependencies": [
+    "ai_task",
+    "media_source"
+  ],
+  "codeowners": [
+    "@bvantech"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "http",
+    "frontend",
+    "panel_custom",
+    "websocket_api"
+  ],
+  "documentation": "https://github.com/bvantech/bin-there",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/bvantech/bin-there/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "2.0.0b5"
+}
