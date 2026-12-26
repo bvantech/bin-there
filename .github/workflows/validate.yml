@@ -19,6 +19,8 @@ jobs:
 
   hacs:
     name: HACS check
+    # HACS can only check a public repo, so this one waits until the repo is public
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     steps:
       - uses: hacs/action@main
