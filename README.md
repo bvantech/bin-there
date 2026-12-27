@@ -110,10 +110,6 @@ and the AI integrations other than Ollama. If something does not work for you, p
 
 Open an issue on this page. Say which Home Assistant version and which printer you have.
 
-## Thanks
-
-If this saved you some digging through bins, you can [buy me a coffee](https://buymeacoffee.com/BVanTech).
-
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
