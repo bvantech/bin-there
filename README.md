@@ -29,7 +29,17 @@ Anyone in the family can scan the label with their phone and see what is inside,
 
 ## Install
 
-### With HACS
+### Home Assistant 2026.11 or newer: the Marketplace
+
+1. Go to **Settings > Marketplace** and pick **Add from link**.
+2. Paste the address of this page under **GitHub link**, set **Type** to **Integration** and press **Add**.
+   The first time, Home Assistant asks you to connect GitHub.
+3. Find **Bin There** in the Marketplace and press **Install**.
+4. Restart Home Assistant.
+
+After that, new versions show up in Home Assistant as an update.
+
+### Older Home Assistant: HACS
 
 1. In HACS, open the menu at the top right and pick **Custom repositories**.
 2. Paste the address of this page, pick **Integration** and press **Add**.
@@ -79,7 +89,7 @@ Take a photo of what is in the bin and the AI suggests a name and a list of thin
 
 | Choice | What it uses |
 |---|---|
-| An AI that is set up in Home Assistant | Any AI integration that offers an "AI Task" that takes pictures, for example Google Gemini, OpenAI, Anthropic, Ollama or Home Assistant Cloud. |
+| An AI that is set up in Home Assistant | Any AI integration that offers an "AI Task" that takes pictures, for example Google Gemini, OpenAI, Anthropic, Ollama or Home Assistant Link (called Home Assistant Cloud before 2026.12). |
 | My Ollama server | An Ollama server on your network with a model that can read pictures, for example `gemma3:4b`. |
 
 **Where the photo goes:** with an AI on the internet, the photo leaves your home and goes to that company.
