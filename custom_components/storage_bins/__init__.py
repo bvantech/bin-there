@@ -104,10 +104,12 @@ CONFIG_SCHEMA = vol.Schema(
 class Bins:
     """Everything the add-on keeps while Home Assistant runs."""
 
-    def __init__(self, hass: HomeAssistant, store: Store, data: dict, photo_dir: Path, options: dict, listeners: set) -> None:
+    def __init__(self, hass: HomeAssistant, store: Store, data: dict, photo_dir: Path, options: dict, listeners: set,
+                 list_loaded: bool = True) -> None:
         self.hass = hass
         self.store = store
         self.data = data
+        self.list_loaded = list_loaded            # False: no saved list was read at start, so no photo is cleared out
         self.photo_dir = photo_dir
         self.blocked = core.blocked_set(options["blocked_users"])
         self.ai = core.ai_settings(options)       # an Ollama server, an AI set up in Home Assistant, or None when switched off
@@ -149,7 +151,7 @@ class Bins:
                 files[name] = os.path.getmtime(self.photo_dir / name)
             except OSError:
                 continue
-        gone = core.orphan_photos(self.data, files, time.time())
+        gone = core.orphan_photos(self.data, files, time.time(), self.list_loaded)
         for name in gone:
             try:
                 os.remove(self.photo_dir / name)
@@ -336,10 +338,11 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Start with the settings from the settings screens. Runs again whenever they are changed."""
     store = Store(hass, 1, DOMAIN)
-    data = await store.async_load() or core.new_data()
+    loaded = await store.async_load()    # None on a new install, and when Home Assistant set a damaged list file aside
+    data = loaded or core.new_data()
     photo_dir = Path(hass.config.path("storage_bins_photos"))
     await hass.async_add_executor_job(lambda: photo_dir.mkdir(exist_ok=True))
-    bins = Bins(hass, store, data, photo_dir, core.clean_options(dict(entry.options)), hass.data[LISTENERS])
+    bins = Bins(hass, store, data, photo_dir, core.clean_options(dict(entry.options)), hass.data[LISTENERS], bool(loaded))
     hass.data[DOMAIN] = bins
 
     await panel_custom.async_register_panel(

@@ -5,6 +5,8 @@
     <venv>/bin/python run_e2e.py --keep     leave the test Home Assistant running at the end (prints its address)
     <venv>/bin/python run_e2e.py --real-ai <Ollama address> <model> <photo.jpg>
                                             only this: one real photo through the add-on to a real Ollama, timed
+    <venv>/bin/python run_e2e.py --lost-list
+                                            only this: a start with a saved list that cannot be read (photos must stay)
 
 Needs a Python environment with the same Home Assistant version as the house:
     python3 -m venv venv && venv/bin/pip install homeassistant==<version> zxing-cpp pillow qrcode
@@ -14,6 +16,7 @@ Family = normal user, Sam = blocked in the add-on's settings) and removes the fo
 It does that four times. Three use the storage_bins: lines in configuration.yaml that older versions needed (they are
 taken over into Home Assistant's settings screens): no photo AI, photo AI + the printer Home Assistant knows, a typed
 printer address. The fourth has no such lines: the add-on is added, changed and removed on the settings screens.
+A fifth start finds a damaged list file and old photos: Home Assistant sets the file aside, and the photos must stay.
 The photo AI in the tests is a stand-in on port 8131 that always "sees" hand tools; nothing is sent to the NAS.
 The printer is a stand-in on port 8632 that keeps the pages it is sent; nothing goes to the real printer.
 """
@@ -888,12 +891,13 @@ async def screen_checks(session, tokens, config_dir, printer):
     check('and no warnings about it, other than the usual "custom add-on" one', not notes, notes[:3])
 
 
-def start_ha(config_dir, python, ai=None, printer=None, ipp_entry=False, yaml=True, fake_vision=False):
+def start_ha(config_dir, python, ai=None, printer=None, ipp_entry=False, yaml=True, fake_vision=False, seed=None):
     """ai: None, or (address, model, seconds to wait) for the add-on's photo-AI settings.
     printer: None, 'ha' (printing on, on the printer Home Assistant knows), or (address, name) for its printer settings.
     ipp_entry: Home Assistant knows the stand-in printer, the way its own IPP integration would hold it.
     yaml: False = no storage_bins: lines in configuration.yaml at all (the add-on is then added on the settings screens).
-    fake_vision: Home Assistant has two stand-in AIs of its own (tests/fake_vision), the way an AI integration offers them."""
+    fake_vision: Home Assistant has two stand-in AIs of its own (tests/fake_vision), the way an AI integration offers them.
+    seed: None, or a function(config_dir) that puts files in the settings folder before Home Assistant starts."""
     os.makedirs(os.path.join(config_dir, 'custom_components'))
     os.symlink(SRC, os.path.join(config_dir, 'custom_components', 'storage_bins'))
     with open(os.path.join(config_dir, 'configuration.yaml'), 'w') as f:
@@ -923,6 +927,8 @@ def start_ha(config_dir, python, ai=None, printer=None, ipp_entry=False, yaml=Tr
         os.makedirs(os.path.join(config_dir, '.storage'))
         with open(os.path.join(config_dir, '.storage', 'core.config_entries'), 'w') as f:
             json.dump({'version': 1, 'minor_version': 5, 'key': 'core.config_entries', 'data': {'entries': entries}}, f)
+    if seed:
+        seed(config_dir)
     log = open(os.path.join(config_dir, 'run.log'), 'w')
     return subprocess.Popen([python, '-m', 'homeassistant', '-c', config_dir], stdout=log, stderr=subprocess.STDOUT)
 
@@ -942,11 +948,11 @@ async def wait_up(session, proc, seconds=240):
     return False
 
 
-async def run_ha(ai, work, printer=None, ipp_entry=False, yaml=True, fake_vision=False):
+async def run_ha(ai, work, printer=None, ipp_entry=False, yaml=True, fake_vision=False, seed=None):
     """Start a throw-away Home Assistant, make the three people, run work(session, tokens, config_dir, proc), stop it.
     work returns True to leave it running (--keep)."""
     config_dir = tempfile.mkdtemp(prefix='ha-bins-test-', dir=os.environ.get('BINS_TMP'))
-    proc = start_ha(config_dir, sys.executable, ai, printer, ipp_entry, yaml, fake_vision)
+    proc = start_ha(config_dir, sys.executable, ai, printer, ipp_entry, yaml, fake_vision, seed)
     before, keep = len(results), False
     try:
         async with aiohttp.ClientSession() as session:
@@ -1086,6 +1092,35 @@ async def full_work(session, tokens, config_dir, proc, fake, printer):
         return True
 
 
+OLD_PHOTOS = ('0123456789abcdef.jpg', '0123456789abcdef_t.jpg')
+
+
+def damaged_list(config_dir):
+    """Before the start: a saved list that is cut off in the middle, and a three-day-old photo that belonged to it."""
+    os.makedirs(os.path.join(config_dir, '.storage'), exist_ok=True)
+    with open(os.path.join(config_dir, '.storage', 'storage_bins'), 'w') as f:
+        f.write('{"version": 1, "minor_version": 1, "key": "storage_bins", "data": {"version": 1, "bins": {"1": {"na')
+    photos = os.path.join(config_dir, 'storage_bins_photos')
+    os.makedirs(photos)
+    old = time.time() - 3 * 24 * 3600
+    for name in OLD_PHOTOS:
+        with open(os.path.join(photos, name), 'wb') as f:
+            f.write(JPEG)
+        os.utime(os.path.join(photos, name), (old, old))
+
+
+async def lost_list_checks(session, tokens, config_dir):
+    """Home Assistant could not read the saved list: the add-on starts empty and must not clear out the photos."""
+    storage = os.listdir(os.path.join(config_dir, '.storage'))
+    check('Home Assistant set the damaged list file aside', any(n.startswith('storage_bins.corrupt') for n in storage), storage)
+    fam = await WS(session, tokens['Family']['access_token']).open()
+    r = await fam.call('storage_bins/list')
+    check('the add-on still starts, with an empty list', r.get('success') and r['result']['bins'] == [], r)
+    await fam.ws.close()
+    left = sorted(os.listdir(os.path.join(config_dir, 'storage_bins_photos')))
+    check('the photos of the lost list are still there, so the list can be put back', left == sorted(OLD_PHOTOS), left)
+
+
 async def real_ai(url, model, photo):
     """One real photo through the add-on to a real Ollama."""
     async def work(session, tokens, config_dir, proc):
@@ -1107,6 +1142,8 @@ async def main():
     if '--real-ai' in sys.argv:
         i = sys.argv.index('--real-ai')
         await real_ai(*sys.argv[i + 1:i + 4])
+    elif '--lost-list' in sys.argv:
+        await run_ha(None, lambda session, tokens, config_dir, proc: lost_list_checks(session, tokens, config_dir), seed=damaged_list)
     else:
         fake, runner = await start_fake_ai()
         printer, printer_runner = await start_fake_printer()
@@ -1116,6 +1153,7 @@ async def main():
             await run_ha(None, lambda session, tokens, config_dir, proc: url_checks(session, tokens, printer),
                          ('ipp://127.0.0.1:%d/ipp/print' % PRINTER_PORT, 'Url printer'))
             await run_ha(None, lambda session, tokens, config_dir, proc: screen_checks(session, tokens, config_dir, printer), None, True, False, True)
+            await run_ha(None, lambda session, tokens, config_dir, proc: lost_list_checks(session, tokens, config_dir), seed=damaged_list)
         finally:
             await runner.cleanup()
             await printer_runner.cleanup()

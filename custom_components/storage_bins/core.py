@@ -174,8 +174,12 @@ def locations(data):
     return [name for name, _ in sorted(seen.values(), key=lambda e: (-e[1], e[0].lower()))]
 
 
-def orphan_photos(data, files, now):
-    """files: {file name: time last changed}. -> names of photo files no bin uses and that are older than a day."""
+def orphan_photos(data, files, now, list_loaded=True):
+    """files: {file name: time last changed}. -> names of photo files no bin uses and that are older than a day.
+    list_loaded False = no saved list was read at start (a new install, or Home Assistant set a damaged list file
+    aside): nothing is removed then, so the photos are still there when the list is put back."""
+    if not list_loaded:
+        return []
     used = {pid[:16] for b in data['bins'].values() for pid in b.get('photos', [])}
     out = []
     for name, mtime in files.items():

@@ -31,20 +31,17 @@ Anyone in the family can scan the label with their phone and see what is inside,
 
 ### Home Assistant 2026.11 or newer: the Marketplace
 
-1. Go to **Settings > Marketplace** and pick **Add from link**.
-2. Paste the address of this page under **GitHub link**, set **Type** to **Integration** and press **Add**.
-   The first time, Home Assistant asks you to connect GitHub.
-3. Find **Bin There** in the Marketplace and press **Install**.
-4. Restart Home Assistant.
+1. Go to **Settings > Marketplace**.
+2. Search for **Bin There** and press **Install**.
+3. Restart Home Assistant.
 
 After that, new versions show up in Home Assistant as an update.
 
 ### Older Home Assistant: HACS
 
-1. In HACS, open the menu at the top right and pick **Custom repositories**.
-2. Paste the address of this page, pick **Integration** and press **Add**.
-3. Find **Bin There** in HACS and press **Download**.
-4. Restart Home Assistant.
+1. Open HACS.
+2. Search for **Bin There** and press **Download**.
+3. Restart Home Assistant.
 
 ### By hand
 

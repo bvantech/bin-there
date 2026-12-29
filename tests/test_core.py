@@ -166,6 +166,12 @@ class PhotoTests(unittest.TestCase):
                  '1111111111111111.jpg': 99_000, 'notes.txt': 0}
         self.assertEqual(sorted(core.orphan_photos(data, files, now=100_000)), ['fedcba9876543210.png', 'fedcba9876543210_t.jpg'])
 
+    def test_no_photo_file_is_cleared_out_when_the_list_could_not_be_read(self):
+        # Home Assistant sets a damaged list file aside and hands over nothing. The list then looks empty,
+        # but its photos must stay so that the list can still be put back.
+        files = {P1: 0, '0123456789abcdef_t.jpg': 0, P2: 0, 'fedcba9876543210_t.jpg': 0}
+        self.assertEqual(core.orphan_photos(core.new_data(), files, now=100_000, list_loaded=False), [])
+
 
 class UserTests(unittest.TestCase):
     def test_blocked_people_are_refused_whatever_the_capitals(self):
