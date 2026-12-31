@@ -17,6 +17,8 @@ Data: .storage/storage_bins (the list) and storage_bins_photos/ (the pictures), 
   - POST /api/storage_bins/print: one label page (a picture made by the page) goes to the house printer as an IPP
     print job, in the kind of file that printer says it takes: the JPEG picture as it is, a PWG raster page made
     from a PNG picture, or a PDF around the JPEG. The page asks first what to draw (storage_bins/print_info).
+  - GET /api/storage_bins/backup: every bin and photo as one zip file, and POST /api/storage_bins/restore: such a
+    file as the request body replaces every bin and photo. Both are for administrators only.
 
 The rules for bins are in core.py, which has no Home Assistant in it and its own tests.
 Photo suggestions: the photo goes from this Home Assistant to the Ollama server named in the settings and nowhere
@@ -30,10 +32,12 @@ import asyncio
 import base64
 from datetime import timedelta
 import io
+import json
 import logging
 import os
 from pathlib import Path
 import secrets
+import tempfile
 import time
 
 import aiohttp
@@ -63,8 +67,8 @@ _LOGGER = logging.getLogger(__name__)
 LISTENERS = f"{DOMAIN}_listeners"      # pages that are open and want to hear about changes; kept when the settings change
 PANEL_URL = "storage-bins"             # also inside the scan codes on printed labels: do not change it
 YAML_ISSUE = "yaml_settings"
-MAX_PHOTO_BYTES = 4 * 1024 * 1024
-MAX_THUMB_BYTES = 300 * 1024
+MAX_PHOTO_BYTES = core.MAX_PHOTO_BYTES
+MAX_THUMB_BYTES = core.MAX_THUMB_BYTES
 MAX_PHOTO_FILES = 2 * core.MAX_BINS * core.MAX_PHOTOS_PER_BIN      # pictures plus their small copies
 NOT_ALLOWED = "This page is not switched on for your login."
 NOT_LOADED = f"{TITLE} is not set up."
@@ -80,6 +84,10 @@ PRINT_TIMEOUT = 60                # seconds for the printer to take one page
 ASK_TIMEOUT = 15                  # seconds for the printer to say what it takes
 PLAN_KEEP = 600                   # seconds that answer is used for the pages that follow
 PRINTER_DOWN = "The printer did not answer. Check that it is switched on."
+ADMIN_ONLY = "Only an administrator of this Home Assistant can save a backup or put one back."
+BACKUP_FAILED = "The backup could not be made. The disk of this Home Assistant may be full."
+RESTORE_FAILED = "The backup could not be put back. The disk of this Home Assistant may be full. The list of bins was not changed."
+RESTORE_TOO_BIG = "That file is too big to be a backup of this add-on. Nothing was changed."
 
 # the settings lines of older versions; they are only read to take them over (see async_setup)
 CONFIG_SCHEMA = vol.Schema(
@@ -124,6 +132,7 @@ class Bins:
         self.print_lock = asyncio.Lock()          # one page at a time, so the pages come out in order
         self.print_times: list[float] = []        # when pages were sent lately (for the limit)
         self.ai_times: list[float] = []           # when the photo AI was asked lately (for the limit)
+        self.backup_lock = asyncio.Lock()         # one backup is made or put back at a time
         self.listeners = listeners
 
     def allowed(self, user) -> bool:
@@ -320,7 +329,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.data.setdefault(LISTENERS, set())
     for command in (ws_list, ws_save, ws_delete, ws_subscribe, ws_suggest, ws_print_info):
         websocket_api.async_register_command(hass, command)
-    for view in (PhotoUploadView, PhotoView, PrintView):
+    for view in (PhotoUploadView, PhotoView, PrintView, BackupView, RestoreView):
         hass.http.register_view(view(hass))
     await hass.http.async_register_static_paths(
         [StaticPathConfig("/storage_bins_static", str(Path(__file__).parent / "frontend"), False)]
@@ -410,6 +419,7 @@ def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
         "bins": core.list_bins(bins.data), "locations": core.locations(bins.data),
         "next_number": core.next_number(bins.data), "limits": _limits(), "user": connection.user.name,
         "ai": bins.ai is not None,
+        "admin": bool(connection.user.is_admin),      # may save a backup and put one back
         "printer": (bins.printer_target() or {}).get("name"),
         "paper": bins.paper,
         "title": bins.title,
@@ -659,3 +669,126 @@ class PhotoView(HomeAssistantView):
             "Cache-Control": "private, max-age=31536000, immutable",
             "X-Content-Type-Options": "nosniff",
         })
+
+
+def _temp_file() -> str:
+    handle, path = tempfile.mkstemp(suffix=".zip", prefix="bin_there_")
+    os.close(handle)
+    return path
+
+
+def _remove_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _backup_access(hass: HomeAssistant, request: web.Request) -> tuple[Bins | None, web.Response | None]:
+    """The running add-on, for an administrator who may use the page; otherwise the answer that says why not."""
+    bins: Bins | None = hass.data.get(DOMAIN)
+    if bins is None:
+        return None, web.Response(status=503, text=NOT_LOADED)
+    user = request.get("hass_user")
+    if not bins.allowed(user):
+        return None, web.Response(status=403, text=NOT_ALLOWED)
+    if not user.is_admin:
+        return None, web.Response(status=403, text=ADMIN_ONLY)
+    return bins, None
+
+
+class BackupView(HomeAssistantView):
+    """Give every bin and photo back as one zip file (core.write_backup). Needs an administrator's login."""
+
+    url = "/api/storage_bins/backup"
+    name = "api:storage_bins:backup"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request) -> web.StreamResponse:
+        bins, refused = _backup_access(self.hass, request)
+        if bins is None:
+            return refused
+        job = self.hass.async_add_executor_job
+        made = dt_util.now()
+        path = await job(_temp_file)
+        try:
+            try:
+                async with bins.backup_lock:
+                    snapshot = json.loads(json.dumps(bins.data))       # the list as it is now; it may change while the file is written
+                    await job(core.write_backup, path, snapshot, str(bins.photo_dir), made.isoformat(timespec="seconds"), bins.title)
+                size = await job(os.path.getsize, path)
+                source = await job(open, path, "rb")
+            except OSError as err:
+                _LOGGER.warning("The backup file could not be made (%s: %s)", type(err).__name__, err)
+                return web.Response(status=507, text=BACKUP_FAILED)
+            try:
+                response = web.StreamResponse(headers={
+                    "Content-Type": "application/zip",
+                    "Content-Disposition": f'attachment; filename="bin-there-backup-{made:%Y-%m-%d}.zip"',
+                    "Content-Length": str(size),
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                })
+                await response.prepare(request)
+                while chunk := await job(source.read, 1024 * 1024):
+                    await response.write(chunk)
+                await response.write_eof()
+                return response
+            finally:
+                await job(source.close)
+        finally:
+            await job(_remove_file, path)
+
+
+class RestoreView(HomeAssistantView):
+    """Take a backup file as the request body and replace every bin and photo with what is in it. The file is looked
+    at first (core.check_backup); a file that is not right changes nothing. Needs an administrator's login."""
+
+    url = "/api/storage_bins/restore"
+    name = "api:storage_bins:restore"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def post(self, request: web.Request) -> web.Response:
+        bins, refused = _backup_access(self.hass, request)
+        if bins is None:
+            return refused
+        if (request.content_length or 0) > core.MAX_BACKUP_BYTES:
+            return web.Response(status=413, text=RESTORE_TOO_BIG)
+        job = self.hass.async_add_executor_job
+        async with bins.backup_lock:
+            path = await job(_temp_file)
+            try:
+                seen = 0
+                target = await job(open, path, "wb")
+                try:
+                    async for chunk in request.content.iter_chunked(1024 * 1024):   # read it all, keep only what fits
+                        seen += len(chunk)
+                        if seen <= core.MAX_BACKUP_BYTES:
+                            await job(target.write, chunk)
+                finally:
+                    await job(target.close)
+                if seen > core.MAX_BACKUP_BYTES:
+                    return web.Response(status=413, text=RESTORE_TOO_BIG)
+                plan = await job(core.check_backup, path)
+                await job(core.unpack_photos, path, plan["files"], str(bins.photo_dir))
+            except core.BinError as err:
+                return web.Response(status=400, text=str(err))
+            except OSError as err:
+                _LOGGER.warning("A backup could not be put back (%s: %s)", type(err).__name__, err)
+                return web.Response(status=507, text=RESTORE_FAILED)
+            finally:
+                await job(_remove_file, path)
+            if self.hass.data.get(DOMAIN) is not bins:               # the settings were changed in the meantime
+                return web.Response(status=503, text="The settings were changed just now. Nothing was changed; try again.")
+            old = [pid for b in bins.data["bins"].values() for pid in b.get("photos", [])]
+            bins.data["bins"] = plan["bins"]
+            bins.list_loaded = True
+            await bins.async_save()
+            await job(bins.remove_photos, old)                       # the pictures of the bins that were replaced
+        _LOGGER.info("A backup was put back by %s: %s bins, %s photos", request["hass_user"].name, len(plan["bins"]), plan["photos"])
+        return self.json({"bins": len(plan["bins"]), "photos": plan["photos"], "missing_photos": plan["missing_photos"],
+                          "skipped_bins": plan["skipped_bins"]})

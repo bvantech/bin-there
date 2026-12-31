@@ -360,7 +360,11 @@ try {
   await ff.go(base + '/storage-bins');
   await ff.until(`window.__qa('.bin').length === 2`, 60000, 400);
   check('the list fits a wall tablet screen', await ff.ev(`window.__fits()`), await ff.ev(`[document.documentElement.scrollWidth, innerWidth]`));
+  check('a family login has no Backup link, only "Print labels"', await ff.ev(`!window.__q('#backup') && !!window.__q('#labels')`), await ff.ev(`window.__txt('.under')`));
   await ff.shot(path.join(shotDir, 'tablet-list.png'));
+  await ff.go(base + '/storage-bins/backup');
+  check('and the backup address shows a family login the list, not the backup screen',
+    await ff.until(`window.__qa('.bin').length === 2`, 60000, 400) && await ff.ev(`!window.__q('#backup-view')`), await ff.ev(`window.__txt('main')`));
   await ff.go(base + '/storage-bins/labels');
   await ff.until(`window.__qa('.label').length === 2`, 60000, 400);
   check('the sticker-sheet tick is remembered on this device', await ff.ev(`!!window.__q('#stickers') && window.__q('#stickers').checked === true`), await ff.ev(`window.__q('#stickers') && window.__q('#stickers').checked`));
@@ -393,6 +397,69 @@ try {
   errs = own(await ff.ev(`window.__errs`), knownBlocked, unknown);
   check('the page caused no errors (blocked login)', errs.length === 0, [errs, 'unknown commands: ' + unknown.join(', ')]);
   await ff.shot(path.join(shotDir, 'phone-blocked.png'));
+
+  // ---- backup: an administrator saves everything as one file and puts it back ----
+  const headA = { Authorization: 'Bearer ' + tokens.Alex.access_token };
+  const picture = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(3000, 7)]);        // enough of a JPEG for the add-on to keep
+  const picId = (await (await fetch(base + '/api/storage_bins/photo', { method: 'POST', headers: headA, body: picture })).json()).id;
+  const twelve = (await admin.call('storage_bins/list')).result.bins.find(b => b.number === 12);
+  await admin.call('storage_bins/save', { bin: { ...twelve, original_number: 12, photos: [picId] } });
+  const atBackup = (await admin.call('storage_bins/list')).result.bins;
+  await ff.preload(preloadFor('Alex'));
+  const knownAdmin = await baseline(ff);
+  await ff.go(base + '/storage-bins');
+  check('an administrator sees a Backup link on the list', await ff.until(`!!(window.__q && window.__q('#backup'))`, 60000, 400), await ff.ev(`window.__txt && window.__txt('.under')`));
+  await ff.ev(`window.__click('#backup')`);
+  check('it opens the backup screen, and the address bar follows', await ff.until(`!!window.__q('#backup-view')`) && await ff.ev(`location.pathname`) === '/storage-bins/backup', await ff.ev(`location.pathname`));
+  check('the backup screen fits a phone', await ff.ev(`window.__fits()`), await ff.ev(`[document.documentElement.scrollWidth, innerWidth]`));
+  await ff.shot(path.join(shotDir, 'phone-backup.png'));
+  // the page starts the download by clicking a link to an address Home Assistant signed; the click is caught here
+  await ff.ev(`(() => { window.__links = []; const real = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () { if (this.hasAttribute('download')) { window.__links.push(this.getAttribute('href')); return; } return real.call(this); }; return true; })()`);
+  await ff.ev(`window.__click('#backup-save')`);
+  check('"Download backup" starts a download from a signed address',
+    await ff.until(`window.__links.length === 1 && window.__links[0].startsWith('/api/storage_bins/backup?authSig=')`, 8000), await ff.ev(`[window.__links, window.__txt('#msg')]`));
+  check('and says where to look', await ff.ev(`(window.__txt('#msg') || '').includes('download has started')`), await ff.ev(`window.__txt('#msg')`));
+  const dl = await fetch(base + (await ff.ev(`window.__links[0]`)));          // no login header: the signature is the login
+  const zip = Buffer.from(await dl.arrayBuffer());
+  check('that address gives a zip file with the list, the readable list and the photo',
+    dl.status === 200 && zip.subarray(0, 2).toString() === 'PK' && /attachment; filename="bin-there-backup-\d{4}-\d\d-\d\d\.zip"/.test(dl.headers.get('content-disposition') || '')
+    && zip.includes('bins.json') && zip.includes('list.txt') && zip.includes('photos/' + picId), [dl.status, dl.headers.get('content-disposition'), zip.length]);
+  // the page keeps a copy of the file for the next steps (as if it had been picked from the downloads folder)
+  await ff.ev(`(async () => { const s = await window.__p()._hass.callWS({ type: 'auth/sign_path', path: '/api/storage_bins/backup' });
+    window.__zip = await (await fetch(s.path)).blob(); return window.__zip.size; })()`);
+  const pick = (what, name) => ff.ev(`(() => { const dt = new DataTransfer(); dt.items.add(new File([${what}], ${JSON.stringify(name)}, { type: 'application/zip' }));
+    const inp = window.__q('#restore-file'); inp.files = dt.files; inp.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  // the house changes after the backup: bin 1 goes, bin 30 comes
+  await admin.call('storage_bins/delete', { number: 1 });
+  await admin.call('storage_bins/save', { bin: { number: 30, name: 'Added after the backup' } });
+  await ff.until(`window.__p()._data.bins.some(b => b.number === 30)`, 8000);
+  await pick('window.__zip', 'my backup.zip');
+  check('choosing a file asks first, and says what will be replaced',
+    await ff.until(`(window.__txt('.ask') || '').includes('Replace the 2 bins that are here now') && window.__txt('.ask').includes('my backup.zip') && window.__txt('.ask').includes('cannot be undone')`),
+    await ff.ev(`window.__txt('.ask')`));
+  await ff.shot(path.join(shotDir, 'phone-backup-ask.png'));
+  await ff.ev(`window.__click('#restore-no')`);
+  check('"No" changes nothing', await ff.until(`!!window.__q('#restore') && !window.__q('.ask')`)
+    && (await admin.call('storage_bins/list')).result.bins.map(b => b.number).join() === '12,30', null);
+  await pick(`'hello, I am not a backup'`, 'holiday.zip');
+  await ff.until(`!!window.__q('#restore-yes')`); await ff.ev(`window.__click('#restore-yes')`);
+  check('a file that is not a backup is refused in plain words and changes nothing',
+    await ff.until(`(window.__txt('#msg') || '').includes('Nothing was changed') && !!window.__q('#restore')`, 15000)
+    && (await admin.call('storage_bins/list')).result.bins.map(b => b.number).join() === '12,30', await ff.ev(`window.__txt('#msg')`));
+  await pick('window.__zip', 'my backup.zip');
+  await ff.until(`!!window.__q('#restore-yes')`); await ff.ev(`window.__click('#restore-yes')`);
+  check('"Yes, replace" puts the backup back and says what came back',
+    await ff.until(`(window.__txt('#msg') || '') === '2 bins and 1 photo are back.'`, 20000), await ff.ev(`window.__txt('#msg')`));
+  const after = (await admin.call('storage_bins/list')).result.bins;
+  check('the bins are as they were when the backup was made', JSON.stringify(after) === JSON.stringify(atBackup), after.map(b => b.number));
+  const back = await fetch(base + '/api/storage_bins/photo/' + picId, { headers: headA });
+  check('and the photo is there again', back.status === 200 && Buffer.from(await back.arrayBuffer()).equals(picture), back.status);
+  await ff.ev(`window.__click('#back')`);
+  check('the list shows them without a reload', await ff.until(`window.__qa('.bin').map(b => b.dataset.number).join() === '1,12'`, 8000), await ff.ev(`window.__qa('.bin').map(b => b.dataset.number)`));
+  unknown = await ff.ev(`window.__unknown`);
+  errs = own(await ff.ev(`window.__errs`), knownAdmin, unknown);
+  check('the page caused no errors (administrator login)', errs.length === 0, [errs, 'unknown commands: ' + unknown.join(', ')]);
 } catch (e) {
   check('the page checks ran to the end', false, String(e && e.stack || e).slice(0, 600));
 } finally {

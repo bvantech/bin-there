@@ -5,7 +5,9 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'custom_components', 'storage_bins'))
 import core  # noqa: E402
@@ -694,6 +696,168 @@ class TestPaperAndFileTypes(unittest.TestCase):
     def test_a_picture_that_is_not_the_stated_size_is_not_made_into_a_page(self):
         with self.assertRaises(core.BinError):
             core.pwg_raster(b'\xff' * 10, 4, 3, 300, 'letter')
+
+
+JPG_BYTES = b'\xff\xd8\xff\xe0' + b'j' * 60
+PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'p' * 40
+MADE = '2026-12-31T09:00:00'
+
+
+class BackupTests(unittest.TestCase):
+    """One file with every bin and photo (a zip), and putting such a file back."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.photos = os.path.join(self.tmp.name, 'photos')
+        os.mkdir(self.photos)
+        self.put(P1, JPG_BYTES)
+        self.put(core.thumb_name(P1), JPG_BYTES[:30])
+        self.put(P2, PNG_BYTES)
+        self.data = core.new_data()
+        save(self.data, name='Christmas lights', location='Basement, back shelf', contents='lights\ntimer', photos=[P1, P2])
+        save(self.data, number=7, name='Tools', now=LATER, user='Sam')
+        self.file = os.path.join(self.tmp.name, 'backup.zip')
+
+    def put(self, name, content, folder=None):
+        with open(os.path.join(folder or self.photos, name), 'wb') as f:
+            f.write(content)
+
+    def make_zip(self, document, entries=None):
+        """A backup file made by hand: `document` goes in as the list (or is left out when None)."""
+        path = os.path.join(self.tmp.name, 'hand.zip')
+        with zipfile.ZipFile(path, 'w') as z:
+            if document is not None:
+                z.writestr('bins.json', document if isinstance(document, (str, bytes)) else json.dumps(document))
+            for name, content in (entries or {}).items():
+                z.writestr(name, content)
+        return path
+
+    def doc(self, bins, **more):
+        return {'format': 'bin-there-backup', 'version': 1, 'made': MADE, 'bins': bins, **more}
+
+    def code_of(self, path):
+        with self.assertRaises(core.BinError) as caught:
+            core.check_backup(path)
+        return caught.exception.code
+
+    def test_a_backup_file_holds_the_bins_the_photos_and_a_list_for_people(self):
+        counts = core.write_backup(self.file, self.data, self.photos, MADE, 'Our bins')
+        self.assertEqual(counts, {'bins': 2, 'photos': 2})
+        with zipfile.ZipFile(self.file) as z:
+            self.assertEqual(sorted(z.namelist()), sorted(['bins.json', 'list.txt', 'photos/' + P1, 'photos/' + core.thumb_name(P1), 'photos/' + P2]))
+            self.assertEqual(z.read('photos/' + P1), JPG_BYTES)
+            document = json.loads(z.read('bins.json'))
+        self.assertEqual((document['format'], document['version'], document['made']), ('bin-there-backup', 1, MADE))
+        self.assertEqual([b['number'] for b in document['bins']], [1, 7])
+
+    def test_putting_a_backup_back_gives_the_same_bins(self):
+        core.write_backup(self.file, self.data, self.photos, MADE, 'Our bins')
+        plan = core.check_backup(self.file)
+        self.assertEqual(plan['bins'], self.data['bins'])
+        self.assertEqual(sorted(plan['files']), sorted([P1, core.thumb_name(P1), P2]))
+        self.assertEqual((plan['photos'], plan['missing_photos'], plan['skipped_bins'], plan['made']), (2, 0, 0, MADE))
+
+    def test_unpacking_copies_the_photos_into_the_photo_folder(self):
+        core.write_backup(self.file, self.data, self.photos, MADE, 'Our bins')
+        plan = core.check_backup(self.file)
+        other = os.path.join(self.tmp.name, 'other house')
+        os.mkdir(other)
+        self.assertEqual(core.unpack_photos(self.file, plan['files'], other), 3)
+        self.assertEqual(sorted(os.listdir(other)), sorted([P1, core.thumb_name(P1), P2]))
+        with open(os.path.join(other, P2), 'rb') as f:
+            self.assertEqual(f.read(), PNG_BYTES)
+
+    def test_the_list_for_people_reads_like_a_list(self):
+        self.assertEqual(core.list_text(self.data, 'Our bins', MADE), '\n'.join([
+            'Our bins', '2 bins, saved on 2026-12-31', '',
+            'Bin 1: Christmas lights', 'Where: Basement, back shelf', '- lights', '- timer', '',
+            'Bin 7: Tools', '']))
+
+    def test_a_photo_that_is_gone_from_the_folder_is_left_out_of_the_backup(self):
+        os.remove(os.path.join(self.photos, P2))
+        counts = core.write_backup(self.file, self.data, self.photos, MADE, 'Our bins')
+        self.assertEqual(counts, {'bins': 2, 'photos': 1})
+        with zipfile.ZipFile(self.file) as z:
+            self.assertEqual(json.loads(z.read('bins.json'))['bins'][0]['photos'], [P1])
+        self.assertEqual(self.data['bins']['1']['photos'], [P1, P2])          # the list in use is not touched
+
+    def test_a_file_that_is_not_a_backup_is_refused(self):
+        junk = os.path.join(self.tmp.name, 'junk.zip')
+        with open(junk, 'wb') as f:
+            f.write(b'this is not a zip file at all')
+        self.assertEqual(self.code_of(junk), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip(None, {'readme.txt': 'hello'})), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip({'format': 'something else', 'version': 1, 'bins': []})), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip('{not json')), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip(self.doc('not a list'))), 'bad_backup')
+
+    def test_a_backup_from_a_newer_version_says_so(self):
+        self.assertEqual(self.code_of(self.make_zip(self.doc([], version=2))), 'newer_backup')
+
+    def test_a_photo_that_is_not_in_the_file_is_left_off_and_counted(self):
+        bins = [{'number': 3, 'name': 'Paint', 'photos': [P1, P2]}]
+        plan = core.check_backup(self.make_zip(self.doc(bins), {'photos/' + P1: JPG_BYTES}))
+        self.assertEqual(plan['bins']['3']['photos'], [P1])
+        self.assertEqual((plan['files'], plan['photos'], plan['missing_photos']), ([P1], 1, 1))
+
+    def test_a_bin_left_with_nothing_is_skipped_and_counted(self):
+        bins = [{'number': 3, 'name': '', 'photos': [P2]}, {'number': 4, 'contents': 'rope'}]
+        plan = core.check_backup(self.make_zip(self.doc(bins)))
+        self.assertEqual((sorted(plan['bins']), plan['skipped_bins'], plan['missing_photos']), (['4'], 1, 1))
+
+    def test_a_photo_file_that_is_not_a_picture_or_is_too_big_is_left_off(self):
+        bins = [{'number': 3, 'name': 'Paint', 'photos': [P1, P2]}]
+        entries = {'photos/' + P1: b'<svg onload=alert(1)>', 'photos/' + P2: PNG_BYTES + b'0' * core.MAX_PHOTO_BYTES,
+                   'photos/' + core.thumb_name(P2): b'not a jpeg'}
+        plan = core.check_backup(self.make_zip(self.doc(bins), entries))
+        self.assertEqual((plan['files'], plan['missing_photos'], sorted(plan['bins'])), ([], 2, ['3']))
+
+    def test_a_picture_under_the_wrong_kind_of_name_is_left_off(self):
+        plan = core.check_backup(self.make_zip(self.doc([{'number': 3, 'name': 'Paint', 'photos': [P1]}]), {'photos/' + P1: PNG_BYTES}))
+        self.assertEqual((plan['files'], plan['missing_photos']), ([], 1))
+
+    def test_names_that_try_to_leave_the_folder_are_never_used(self):
+        bins = [{'number': 3, 'name': 'Paint', 'photos': ['../evil.jpg', 'photos/../../x.jpg', P1]}]
+        entries = {'../evil.jpg': JPG_BYTES, 'photos/../../x.jpg': JPG_BYTES, 'photos/' + P1: JPG_BYTES, '/etc/passwd': 'x'}
+        path = self.make_zip(self.doc(bins), entries)
+        plan = core.check_backup(path)
+        self.assertEqual((plan['files'], plan['bins']['3']['photos']), ([P1], [P1]))
+        out = os.path.join(self.tmp.name, 'out')
+        os.mkdir(out)
+        with self.assertRaises(core.BinError):
+            core.unpack_photos(path, ['../evil.jpg'], out)
+        self.assertEqual(os.listdir(out), [])
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), sorted(['photos', 'hand.zip', 'out']))
+
+    def test_text_in_a_backup_is_tidied_like_typed_text(self):
+        bins = [{'number': 3, 'name': '  Paint \x00 cans ' + 'x' * 100, 'location': 5, 'contents': 'red\r\n\r\n\r\n\r\nblue',
+                 'created': LATER, 'created_by': 'Sam' * 100, 'updated': ['odd'], 'extra': 'ignored'}]
+        b = core.check_backup(self.make_zip(self.doc(bins)))['bins']['3']
+        self.assertEqual(b['name'], ('Paint cans ' + 'x' * 100)[:core.NAME_MAX].strip())
+        self.assertEqual((b['location'], b['contents'], b['photos']), ('', 'red\n\nblue', []))
+        self.assertEqual((b['created'], len(b['created_by']), b['updated'], b['updated_by']), (LATER, core.NAME_MAX, '', ''))
+        self.assertEqual(sorted(b), sorted(['number', 'name', 'location', 'contents', 'photos', 'created', 'created_by', 'updated', 'updated_by']))
+
+    def test_a_list_that_cannot_be_right_is_refused(self):
+        self.assertEqual(self.code_of(self.make_zip(self.doc([{'number': 3, 'name': 'a'}, {'number': 3, 'name': 'b'}]))), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip(self.doc([{'number': 0, 'name': 'a'}]))), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip(self.doc([{'number': '3', 'name': 'a'}]))), 'bad_backup')
+        self.assertEqual(self.code_of(self.make_zip(self.doc(['a bin']))), 'bad_backup')
+        too_many = [{'number': n, 'name': 'x'} for n in range(1, core.MAX_BINS + 2)]
+        self.assertEqual(self.code_of(self.make_zip(self.doc(too_many))), 'bad_backup')
+
+    def test_a_bin_takes_no_more_photos_than_the_limit(self):
+        ids = ['%016x.jpg' % n for n in range(core.MAX_PHOTOS_PER_BIN + 2)]
+        plan = core.check_backup(self.make_zip(self.doc([{'number': 3, 'photos': ids + ids[:1]}]), {'photos/' + i: JPG_BYTES for i in ids}))
+        self.assertEqual(plan['bins']['3']['photos'], ids[:core.MAX_PHOTOS_PER_BIN])
+        self.assertEqual((len(plan['files']), plan['missing_photos']), (core.MAX_PHOTOS_PER_BIN, 0))
+
+    def test_a_zip_stuffed_with_files_or_with_a_huge_list_is_refused(self):
+        stuffed = self.make_zip(self.doc([]), {'photos/%05d' % n: b'' for n in range(core.BACKUP_MAX_FILES)})
+        self.assertEqual(self.code_of(stuffed), 'bad_backup')
+        huge = self.make_zip(json.dumps(self.doc([])) + ' ' * core.BACKUP_LIST_MAX)
+        self.assertEqual(self.code_of(huge), 'bad_backup')
 
 
 if __name__ == '__main__':

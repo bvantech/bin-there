@@ -6,9 +6,12 @@ Data shape, as saved by Home Assistant:
                                    "updated": iso, "updated_by": name}}}
 """
 import json
+import os
 import re
 import struct
 from urllib.parse import urlsplit
+import zipfile
+import zlib
 
 PRODUCT = 'Bin There'               # what the add-on is called
 EARLY_NAME = 'Home inventory'       # what its early version (settings in configuration.yaml) was called in the sidebar
@@ -20,6 +23,19 @@ NAME_MAX = 60
 LOCATION_MAX = 60
 CONTENTS_MAX = 4000
 ORPHAN_GRACE = 24 * 3600            # an uploaded photo that no bin uses is removed after a day
+MAX_PHOTO_BYTES = 4 * 1024 * 1024
+MAX_THUMB_BYTES = 300 * 1024        # a photo's small copy, for the list
+# a backup: one zip file with the list of bins (bins.json), the same as a list for people (list.txt) and the photos
+BACKUP_FORMAT = 'bin-there-backup'
+BACKUP_VERSION = 1
+BACKUP_LIST = 'bins.json'
+BACKUP_TEXT = 'list.txt'
+BACKUP_PHOTOS = 'photos/'
+BACKUP_LIST_MAX = 8 * 1024 * 1024   # far more than the fullest list of bins needs
+BACKUP_MAX_FILES = 2 + 2 * MAX_BINS * MAX_PHOTOS_PER_BIN
+MAX_BACKUP_BYTES = 2 * 1024 ** 3    # the biggest backup file that is taken back
+BAD_BACKUP = 'That file is not a backup of this add-on, or it is damaged. Nothing was changed.'
+NEWER_BACKUP = 'That backup was made by a newer version of this add-on. Update the add-on first. Nothing was changed.'
 
 # Optional: a picture-reading AI (Ollama) suggests a name and a list from a photo. It only suggests.
 AI_MAX_ITEMS = 8
@@ -187,6 +203,155 @@ def orphan_photos(data, files, now, list_loaded=True):
         if m and m.group(1) not in used and now - mtime > ORPHAN_GRACE:
             out.append(name)
     return out
+
+
+def list_text(data, title, made):
+    """Every bin as a plain list that people can read and print."""
+    bins = list_bins(data)
+    lines = [title, '%s, saved on %s' % ('1 bin' if len(bins) == 1 else '%d bins' % len(bins), made[:10]), '']
+    for b in bins:
+        lines.append('Bin %d: %s' % (b['number'], b['name']) if b['name'] else 'Bin %d' % b['number'])
+        if b['location']:
+            lines.append('Where: ' + b['location'])
+        lines.extend('- ' + line.strip() for line in b['contents'].split('\n') if line.strip())
+        lines.append('')
+    return '\n'.join(lines)
+
+
+def write_backup(path, data, photo_dir, made, title):
+    """Write every bin and photo into one zip file at `path`. -> {'bins': how many, 'photos': how many}
+    A photo whose file is gone from the photo folder is left out of the file, and off its bin in the file."""
+    bins, written = [], set()
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as z:          # pictures are squeezed already
+        for b in list_bins(data):
+            kept = []
+            for pid in b.get('photos', []):
+                if not valid_photo_id(pid):
+                    continue
+                if pid not in written:
+                    try:
+                        z.write(os.path.join(photo_dir, pid), BACKUP_PHOTOS + pid)
+                    except OSError:
+                        continue
+                    written.add(pid)
+                    try:
+                        z.write(os.path.join(photo_dir, thumb_name(pid)), BACKUP_PHOTOS + thumb_name(pid))
+                    except OSError:
+                        pass                                           # the small copy is made again when it is missing
+                kept.append(pid)
+            bins.append({**b, 'photos': kept})
+        document = {'format': BACKUP_FORMAT, 'version': BACKUP_VERSION, 'made': made, 'title': title, 'bins': bins}
+        z.writestr(BACKUP_LIST, json.dumps(document, indent=1, ensure_ascii=False), zipfile.ZIP_DEFLATED)
+        z.writestr(BACKUP_TEXT, list_text({'bins': {str(b['number']): b for b in bins}}, title, made), zipfile.ZIP_DEFLATED)
+    return {'bins': len(bins), 'photos': len(written)}
+
+
+_ZIP_TROUBLE = (zipfile.BadZipFile, zlib.error, KeyError, ValueError, RuntimeError, NotImplementedError, EOFError, RecursionError)
+
+
+def check_backup(path):
+    """Look at a backup file and change nothing. -> {'bins': the bins as they would be saved, 'files': the file names
+    to copy from the backup into the photo folder (each one looked at: a picture, not too big), 'photos': how many
+    photos that is, 'missing_photos': photos a bin names that are not usable in the file (left off the bin),
+    'skipped_bins': bins left with nothing in them, 'made': when the backup was made}.
+    Raises BinError when the file is not a backup that can be put back. Only names this add-on gives its own photo
+    files are ever used, so nothing in the file can point outside the photo folder."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            if len(infos) > BACKUP_MAX_FILES:
+                raise BinError('bad_backup', BAD_BACKUP)
+            by_name = {i.filename: i for i in infos}
+            info = by_name.get(BACKUP_LIST)
+            if info is None or info.file_size > BACKUP_LIST_MAX:
+                raise BinError('bad_backup', BAD_BACKUP)
+            document = json.loads(z.read(info))
+
+            def usable(name, kinds, most):
+                i = by_name.get(BACKUP_PHOTOS + name)
+                if i is None or i.is_dir() or i.flag_bits & 0x1 or i.file_size > most:
+                    return False
+                with z.open(i) as f:
+                    return sniff_image(f.read(12)) in kinds
+
+            return _backup_plan(document, usable)
+    except OSError as err:
+        if isinstance(err, FileNotFoundError):
+            raise
+        raise BinError('bad_backup', BAD_BACKUP) from err
+    except _ZIP_TROUBLE as err:
+        raise BinError('bad_backup', BAD_BACKUP) from err
+
+
+def _backup_plan(document, usable):
+    if not isinstance(document, dict) or document.get('format') != BACKUP_FORMAT:
+        raise BinError('bad_backup', BAD_BACKUP)
+    version, raw_bins = document.get('version'), document.get('bins')
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise BinError('bad_backup', BAD_BACKUP)
+    if version > BACKUP_VERSION:
+        raise BinError('newer_backup', NEWER_BACKUP)
+    if not isinstance(raw_bins, list) or len(raw_bins) > MAX_BINS:
+        raise BinError('bad_backup', BAD_BACKUP)
+    bins, files, numbers, missing, skipped = {}, [], set(), 0, 0
+    for raw in raw_bins:
+        if not isinstance(raw, dict):
+            raise BinError('bad_backup', BAD_BACKUP)
+        try:
+            number = _check_number(raw.get('number'))
+        except BinError:
+            raise BinError('bad_backup', BAD_BACKUP) from None
+        if number in numbers:
+            raise BinError('bad_backup', BAD_BACKUP)
+        numbers.add(number)
+        kept = []
+        for pid in (raw.get('photos') if isinstance(raw.get('photos'), list) else []):
+            if pid in kept:
+                continue
+            if len(kept) >= MAX_PHOTOS_PER_BIN:
+                break
+            if valid_photo_id(pid) and usable(pid, (pid.rsplit('.', 1)[1],), MAX_PHOTO_BYTES):
+                kept.append(pid)
+            else:
+                missing += 1
+        name = clean_text(raw.get('name'), NAME_MAX)
+        contents = clean_text(raw.get('contents'), CONTENTS_MAX, multiline=True)
+        if not (name or contents or kept):
+            skipped += 1
+            continue
+        for pid in kept:
+            if pid not in files:
+                files.append(pid)
+                if usable(thumb_name(pid), ('jpg',), MAX_THUMB_BYTES):
+                    files.append(thumb_name(pid))
+        bins[str(number)] = {
+            'number': number, 'name': name, 'location': clean_text(raw.get('location'), LOCATION_MAX), 'contents': contents, 'photos': kept,
+            'created': clean_text(raw.get('created'), 40), 'created_by': clean_text(raw.get('created_by'), NAME_MAX),
+            'updated': clean_text(raw.get('updated'), 40), 'updated_by': clean_text(raw.get('updated_by'), NAME_MAX)}
+    return {'bins': bins, 'files': files, 'photos': sum(1 for f in files if valid_photo_id(f)), 'missing_photos': missing,
+            'skipped_bins': skipped, 'made': clean_text(document.get('made'), 40)}
+
+
+def unpack_photos(path, files, photo_dir):
+    """Copy the pictures check_backup named out of the backup file into the photo folder. -> how many files."""
+    done = 0
+    try:
+        with zipfile.ZipFile(path) as z:
+            for name in files:
+                m = _FILE_RE.match(name) if isinstance(name, str) else None
+                if not m:
+                    raise BinError('bad_backup', BAD_BACKUP)
+                most = MAX_THUMB_BYTES if m.group(2) else MAX_PHOTO_BYTES
+                with z.open(z.getinfo(BACKUP_PHOTOS + name)) as src:
+                    picture = src.read(most + 1)
+                if len(picture) > most:
+                    raise BinError('bad_backup', BAD_BACKUP)
+                with open(os.path.join(photo_dir, name), 'wb') as out:
+                    out.write(picture)
+                done += 1
+    except _ZIP_TROUBLE as err:
+        raise BinError('bad_backup', BAD_BACKUP) from err
+    return done
 
 
 def ai_request(model, image_b64):

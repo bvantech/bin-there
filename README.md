@@ -17,6 +17,7 @@ Anyone in the family can scan the label with their phone and see what is inside,
 - **Print labels** with a QR code, 10 to a page, on plain paper or on sticker sheets.
 - Scan a label with the phone camera and the Home Assistant app opens on that bin.
 - Optional: an AI looks at the photo and fills in the name and the list for you.
+- **Backup**: one button saves every bin and photo as one file, and the same screen puts such a file back.
 - Everything is kept on your own Home Assistant. Nothing is sent anywhere unless you switch the AI part on.
 
 ## What you need
@@ -92,13 +93,25 @@ Take a photo of what is in the bin and the AI suggests a name and a list of thin
 **Where the photo goes:** with an AI on the internet, the photo leaves your home and goes to that company.
 With an AI on your own network, it stays at home. With the AI part switched off, photos never leave Home Assistant.
 
+## Backup
+
+An administrator sees a **Backup** link at the top of the list.
+
+- **Download backup** gives one zip file with every bin and every photo. Inside it is also `list.txt`,
+  a plain list of all bins that you can open and print.
+- **Put a backup back** takes such a file. It replaces every bin and photo that is there now, after asking once.
+  Use it when you move to a new Home Assistant, or to undo a mistake.
+
+Keep the file somewhere other than Home Assistant. Home Assistant's own backups also hold the bins and photos;
+this file is for when you want only the bins, or want to read the list without Home Assistant.
+
 ## Good to know
 
 - **Who can see the bins.** People on the "may not use it" list are refused by the page and by everything behind it.
   Home Assistant itself has no fine-grained permissions, so do not treat this as a lock for secrets.
 - **Photos in the media system.** To hand a photo to an AI, the add-on is listed in Home Assistant's media browser
   as "Bin There". It shows no photos there.
-- **Limits.** 500 bins, 6 photos per bin, 4 MB per photo, 30 printed pages in ten minutes.
+- **Limits.** 500 bins, 6 photos per bin, 4 MB per photo, 30 printed pages in ten minutes, a backup file of up to 2 GB.
 - **Language.** English only for now.
 - **Old settings lines.** If you used an early version with `storage_bins:` lines in `configuration.yaml`,
   they are taken over once, and the page keeps its old name in the sidebar. Home Assistant then tells you that you can remove them.
@@ -111,7 +124,7 @@ and a real Home Assistant with stand-in printers and stand-in AIs.
 Tried on real hardware: an HP OfficeJet Pro (JPEG), Letter paper, plain paper. The QR codes scan.
 
 Not tried on real hardware yet: printers that only take PWG raster or PDF, A4 sticker sheets,
-and the AI integrations other than Ollama. If something does not work for you, please open an issue.
+the AI integrations other than Ollama, and downloading a backup inside the phone apps (it is tested in a browser). If something does not work for you, please open an issue.
 
 ## Questions and problems
 

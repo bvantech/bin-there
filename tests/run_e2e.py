@@ -433,6 +433,7 @@ async def api_checks(session, tokens, config_dir, fake, printer):
     async with session.get(BASE + '/api/panels' if False else BASE + '/storage_bins_static/storage-bins-panel.js') as resp:
         text = await resp.text()
         check('the page file is served', resp.status == 200 and 'storage-bins-panel' in text, resp.status)
+    await backup_checks(session, head, alex, fam)
     panels = (await alex.call('get_panels')).get('result', {})
     p = panels.get('storage-bins', {})
     # (this test house has the early version's settings lines, and the early version was called "Home inventory")
@@ -442,6 +443,99 @@ async def api_checks(session, tokens, config_dir, fake, printer):
     check('and the page is told that name', r.get('success') and r['result'].get('title') == 'Home inventory', (r.get('result') or {}).get('title'))
     for w in (alex, fam, sam):
         await w.ws.close()
+
+
+async def backup_checks(session, head, alex, fam):
+    """One file with every bin and photo, and putting it back. Only an administrator may do either."""
+    import io
+    import zipfile
+
+    address, back = BASE + '/api/storage_bins/backup', BASE + '/api/storage_bins/restore'
+
+    async def bins_now():
+        return (await fam.call('storage_bins/list'))['result']['bins']
+
+    async def photo(pid):
+        async with session.get(BASE + '/api/storage_bins/photo/' + pid, headers=head('Alex')) as resp:
+            return resp.status, await resp.read()
+
+    async with session.post(BASE + '/api/storage_bins/photo', data=JPEG, headers=head('Alex')) as resp:
+        pid = (await resp.json())['id']
+    r = await alex.call('storage_bins/save', bin={'number': 4000, 'name': 'Backup test', 'location': 'Attic', 'contents': 'rope\ntape', 'photos': [pid]})
+    check('(a bin with a photo for the backup checks was added)', r.get('success'), r)
+    before = await bins_now()
+    used = sorted({p for b in before for p in b['photos']})
+    r, r2 = await alex.call('storage_bins/list'), await fam.call('storage_bins/list')
+    check('the list tells the page who is an administrator', r['result'].get('admin') is True and r2['result'].get('admin') is False, (r['result'].get('admin'), r2['result'].get('admin')))
+
+    # saving a backup
+    for who, want in (('Family', 403), ('Sam', 403), (None, 401)):
+        async with session.get(address, headers=head(who) if who else {}) as resp:
+            check('a backup is refused for %s' % (who or 'someone without a login'), resp.status == want, resp.status)
+    async with session.get(address, headers=head('Alex')) as resp:
+        blob = await resp.read()
+        check('an administrator gets one zip file with a dated name',
+              resp.status == 200 and resp.headers.get('Content-Type') == 'application/zip' and blob[:2] == b'PK'
+              and 'attachment; filename="bin-there-backup-20' in resp.headers.get('Content-Disposition', ''), (resp.status, dict(resp.headers)))
+    z = zipfile.ZipFile(io.BytesIO(blob))
+    doc = json.loads(z.read('bins.json'))
+    check('the file holds every bin as it is', doc.get('format') == 'bin-there-backup' and doc.get('bins') == before, doc.get('bins'))
+    check('and every photo, byte for byte', used and all([z.read('photos/' + p) == (await photo(p))[1] for p in used]), z.namelist())
+    text = z.read('list.txt').decode()
+    check('and a list that people can read and print', 'Bin 4000: Backup test' in text and 'Where: Attic' in text and '- rope' in text, text[-200:])
+    r = await alex.call('auth/sign_path', path='/api/storage_bins/backup')
+    async with session.get(BASE + ((r.get('result') or {}).get('path') or '/none')) as resp:
+        check('the download works through an address Home Assistant signed for the administrator (how the page does it)',
+              resp.status == 200 and (await resp.read())[:2] == b'PK', resp.status)
+    r = await fam.call('auth/sign_path', path='/api/storage_bins/backup')
+    async with session.get(BASE + ((r.get('result') or {}).get('path') or '/none')) as resp:
+        check('an address signed for a normal user is refused', resp.status == 403, resp.status)
+    leftovers = [n for n in os.listdir(tempfile.gettempdir()) if n.startswith('bin_there_')]
+    check('no work file is left behind after a download', not leftovers, leftovers)
+
+    # putting a backup back
+    for who, want in (('Family', 403), ('Sam', 403), (None, 401)):
+        async with session.post(back, data=blob, headers=head(who) if who else {}) as resp:
+            check('putting a backup back is refused for %s' % (who or 'someone without a login'), resp.status == want, resp.status)
+    async with session.post(back, data=b'this is not a backup', headers=head('Alex')) as resp:
+        said = await resp.text()
+        check('a file that is not a backup is refused in plain words', resp.status == 400 and 'Nothing was changed' in said, (resp.status, said))
+    check('and the bins are untouched by all of that', await bins_now() == before, None)
+
+    # the house changes after the backup: a bin goes, another one comes with a new photo
+    async with session.post(BASE + '/api/storage_bins/photo', data=JPEG + b'later', headers=head('Alex')) as resp:
+        later = (await resp.json())['id']
+    await alex.call('storage_bins/delete', number=4000)
+    await alex.call('storage_bins/save', bin={'number': 4001, 'name': 'Added after the backup', 'photos': [later]})
+    check('(the photo of the deleted bin is gone, the new one is there)', (await photo(pid))[0] == 404 and (await photo(later))[0] == 200, None)
+    alex.events.clear()
+    async with session.post(back, data=blob, headers=head('Alex')) as resp:
+        body = await resp.json() if resp.status == 200 else await resp.text()
+        check('an administrator can put the backup back', resp.status == 200 and body == {'bins': len(before), 'photos': len(used), 'missing_photos': 0, 'skipped_bins': 0}, (resp.status, body))
+    check('the bins are again as they were when the backup was made', await bins_now() == before, None)
+    check('the photos are back, byte for byte', all([(await photo(p)) == (200, z.read('photos/' + p)) for p in used]), None)
+    check('the photo of a bin that the backup replaced is removed', (await photo(later))[0] == 404, None)
+    ev = await alex.wait_event()
+    check('open screens are told that the list changed', bool(ev) and ev['event'].get('changed') is True, ev)
+
+    # a backup with a photo file that is not a picture: the bin comes back without it, and it is counted
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as made:
+        made.writestr('bins.json', json.dumps({'format': 'bin-there-backup', 'version': 1, 'made': 'x', 'bins': [
+            {'number': 5, 'name': 'Paint', 'photos': ['00000000000000aa.jpg', '../secrets.yaml']}, {'number': 6, 'photos': ['00000000000000bb.jpg']}]}))
+        made.writestr('photos/00000000000000aa.jpg', '<svg onload=alert(1)>')
+        made.writestr('../secrets.yaml', 'x: 1')
+    async with session.post(back, data=out.getvalue(), headers=head('Alex')) as resp:
+        body = await resp.json() if resp.status == 200 else await resp.text()
+        check('a backup with a bad photo comes back without that photo and says so',
+              resp.status == 200 and body == {'bins': 1, 'photos': 0, 'missing_photos': 3, 'skipped_bins': 1}, (resp.status, body))
+    now = await bins_now()
+    check('and nothing from the file lands outside the photo folder', [b['number'] for b in now] == [5] and now[0]['photos'] == [] and (await photo('00000000000000aa.jpg'))[0] == 404, now)
+    async with session.post(back, data=blob, headers=head('Alex')) as resp:
+        check('(the good backup is put back again for the checks that follow)', resp.status == 200 and await bins_now() == before, resp.status)
+    alex.events.clear()
+    leftovers = [n for n in os.listdir(tempfile.gettempdir()) if n.startswith('bin_there_')]
+    check('no work file is left behind after putting backups back', not leftovers, leftovers)
 
 
 async def off_checks(session, tokens):

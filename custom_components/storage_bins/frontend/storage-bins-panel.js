@@ -4,6 +4,7 @@
 //   /storage-bins/<n>        one bin          (this is what a label's scan code opens)
 //   /storage-bins/<n>/edit   change a bin     /storage-bins/new[?n=<n>]   add a bin
 //   /storage-bins/labels     labels to print
+//   /storage-bins/backup     save every bin and photo as one file, or put such a file back (administrators only)
 // If the add-on has a photo AI set up, a new photo in the form is shown to it. It fills in an empty name and
 // offers what it saw as things to tap; it never changes what someone typed.
 // Everything people type is put on the page as plain text (textContent), never as HTML.
@@ -44,6 +45,7 @@ p { margin: 0 0 12px; line-height: 1.4; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
 .tools { display: flex; gap: 8px; }
 .under { display: flex; justify-content: space-between; align-items: center; margin: 4px 2px 8px; min-height: 32px; }
+.links { display: flex; gap: 16px; }
 input[type=text], input[type=search], input[type=number], textarea { width: 100%; min-width: 0; font-size: 16px; padding: 12px 14px; border-radius: 12px;
   border: 1px solid var(--divider-color, #ccc); background: var(--card-background-color, #fff); }
 textarea { min-height: 160px; resize: vertical; line-height: 1.4; }
@@ -257,6 +259,7 @@ class StorageBinsPanel extends HTMLElement {
     const parts = location.pathname.slice(BASE.length).split('/').filter(Boolean);
     if (!parts.length) return { name: 'list' };
     if (parts[0] === 'labels') return { name: 'labels' };
+    if (parts[0] === 'backup') return { name: 'backup' };
     if (parts[0] === 'new') { const n = Number(new URLSearchParams(location.search).get('n')); return { name: 'edit', number: null, preset: Number.isInteger(n) && n > 0 ? n : null }; }
     if (!/^\d{1,4}$/.test(parts[0])) return { name: 'list' };
     return { name: parts[1] === 'edit' ? 'edit' : 'bin', number: Number(parts[0]) };
@@ -278,6 +281,7 @@ class StorageBinsPanel extends HTMLElement {
     if (v.name === 'bin') return this._renderBin(v.number);
     if (v.name === 'edit') return this._renderEdit(v);
     if (v.name === 'labels') return this._renderLabels();
+    if (v.name === 'backup' && this._data.admin) return this._renderBackup();
     return this._renderList();
   }
 
@@ -361,7 +365,9 @@ class StorageBinsPanel extends HTMLElement {
         h('input', { id: 'search', type: 'search', placeholder: 'Search bins and what is in them', 'aria-label': 'Search', autocomplete: 'off', value: this._query,
           oninput: e => { this._query = e.target.value; this._fillList(); } }),
         h('button', { id: 'add', class: 'primary', text: 'Add bin', onclick: () => this._go('/new') })),
-      h('div', { class: 'under' }, this._count, h('button', { id: 'labels', class: 'link', text: 'Print labels', onclick: () => this._go('/labels') })),
+      h('div', { class: 'under' }, this._count, h('span', { class: 'links' },
+        this._data.admin && h('button', { id: 'backup', class: 'link', text: 'Backup', onclick: () => this._go('/backup') }),
+        h('button', { id: 'labels', class: 'link', text: 'Print labels', onclick: () => this._go('/labels') }))),
       this._listBox));
     this._fillList();
   }
@@ -693,6 +699,73 @@ class StorageBinsPanel extends HTMLElement {
   }
 
   _printFrame(frame) { frame.contentWindow.focus(); frame.contentWindow.print(); }
+
+  // ---- backup (administrators only; Home Assistant checks that again) ----
+  _renderBackup() {
+    this._header('Backup', true);
+    const count = n => (n === 1 ? '1 bin' : n + ' bins');
+    const actions = h('div', { class: 'row' });
+    const file = h('input', { id: 'restore-file', type: 'file', accept: '.zip,application/zip', hidden: true,
+      onchange: e => { const f = e.target.files[0]; e.target.value = ''; if (f) ask(f); } });
+    const normal = () => actions.replaceChildren(h('button', { id: 'restore', class: 'plain', text: 'Choose a backup file', onclick: () => file.click() }));
+    const ask = f => {
+      this._say('');
+      actions.replaceChildren(
+        h('span', { class: 'ask', text: 'Replace ' + (this._data.bins.length ? 'the ' + count(this._data.bins.length) + ' that ' + (this._data.bins.length === 1 ? 'is' : 'are') + ' here now' : 'the list here')
+          + ' with what is in “' + f.name + '”? This cannot be undone.' }),
+        h('button', { id: 'restore-yes', class: 'primary dangerbg', text: 'Yes, replace', onclick: () => this._restore(f, actions, normal) }),
+        h('button', { id: 'restore-no', class: 'plain', text: 'No', onclick: normal }));
+    };
+    normal();
+    this._main.replaceChildren(h('div', { class: 'inner', id: 'backup-view' },
+      h('div', { class: 'card' }, h('h2', { text: 'Save a backup' }),
+        h('p', { text: 'One file with every bin and every photo. Inside it is also a plain list of all bins (list.txt) that you can open and print. Keep the file somewhere other than this Home Assistant.' }),
+        h('div', { class: 'row' }, h('button', { id: 'backup-save', class: 'primary', text: 'Download backup', onclick: () => this._downloadBackup() }))),
+      h('div', { class: 'card' }, h('h2', { text: 'Put a backup back' }),
+        h('p', { text: 'Every bin and photo that is here now is replaced by the ones in the file. Use it after moving to a new Home Assistant, or to undo a mistake.' }),
+        file, actions),
+      h('p', { id: 'msg', role: 'alert' })));
+  }
+
+  /** The browser fetches the file itself (so a big backup does not have to fit in this page's memory), through an
+   *  address Home Assistant signs for this login and that works for a short time only. */
+  async _downloadBackup() {
+    this._say('Getting the backup ready…', true);
+    try {
+      const signed = await this._hass.callWS({ type: 'auth/sign_path', path: '/api/storage_bins/backup' });
+      const a = h('a', { href: signed.path, download: '' });
+      a.style.display = 'none';
+      this.shadowRoot.append(a); a.click(); a.remove();
+      this._say('The download has started. Look in this device’s downloads for bin-there-backup.', true);
+    } catch (e) {
+      this._say('The backup could not be started. Try again.');
+    }
+  }
+
+  async _restore(file, actions, normal) {
+    if (this._restoring) return;
+    this._restoring = true;
+    actions.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    this._say('Sending the file and putting the bins back. Keep this page open…', true);
+    try {
+      const r = await this._hass.fetchWithAuth('/api/storage_bins/restore', { method: 'POST', body: file, headers: { 'Content-Type': 'application/zip' } });
+      if (!r.ok) {
+        const t = (await r.text().catch(() => '')).trim();
+        throw new Error(t && t.length < 200 && !t.startsWith('<') ? t : 'The backup could not be put back. Nothing was changed.');
+      }
+      const got = await r.json();
+      this._draft = null;                       // a form that was left open belongs to the old list
+      await this._load(false);
+      normal();
+      const n = (k, one, many) => (k === 1 ? '1 ' + one : k + ' ' + many);
+      this._say(n(got.bins, 'bin', 'bins') + ' and ' + n(got.photos, 'photo', 'photos') + ' are back.'
+        + (got.missing_photos ? ' ' + n(got.missing_photos, 'photo was', 'photos were') + ' not in the file.' : '')
+        + (got.skipped_bins ? ' ' + n(got.skipped_bins, 'empty bin was', 'empty bins were') + ' left out.' : ''), true);
+    } catch (e) {
+      normal(); this._say(e);
+    }
+    this._restoring = false;
+  }
 }
 
 if (!customElements.get('storage-bins-panel')) customElements.define('storage-bins-panel', StorageBinsPanel);
